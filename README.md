@@ -58,7 +58,7 @@ Read the whole file before overwriting it.
 
 | 命令 | 作用 |
 |---|---|
-| `/write-guard status` | 查看当前开关与本会话的账本计数 |
+| `/write-guard status` | 查看当前开关与本会话的记录计数 |
 | `/write-guard allow <path>` | 在本会话中豁免该路径（例如重建构建产物） |
 | `/write-guard off` | 在本会话中关闭拦截；切换会话后恢复配置文件中的值 |
 | `/write-guard forget` | 清除本会话的读取与豁免记录 |
