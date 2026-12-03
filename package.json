@@ -1,6 +1,6 @@
 {
   "name": "pi-write-guard",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "用于解决 pi 偶发性直接 write 覆盖已有文件的毛病：覆盖前必须在本会话内完整读一遍。",
   "license": "MIT",
   "author": "cai7199",

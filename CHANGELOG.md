@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.1] — 2026-12-04
+
+### Changed
+
+- Refusal reasons include the rejected path and the underlying OS error: `Cannot resolve "<path>": ...` and `Cannot stat "<path>": EACCES`, instead of a generic retry hint.
+
 ## [0.1.0] — 2026-12-02
 
 首个公开版本。从 `pi-manager` 的本地实现整理出来，只去掉与本地仓库绑定的部分（共享库内联成 `src/lib/`）。

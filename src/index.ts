@@ -191,8 +191,9 @@ export default function writeGuard(pi: ExtensionAPI) {
 		let absolute: string;
 		try {
 			absolute = toolPath(input.path, ctx.cwd);
-		} catch {
-			return { block: true, reason: "Cannot resolve the target path — fix it and retry." };
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			return { block: true, reason: `Cannot resolve ${JSON.stringify(input.path)}: ${message}` };
 		}
 		// lstat：悬空符号链接不能被当成“不存在的新文件”放行；指向真实文件的链接按目标核对。
 		// 全部走异步（fs/promises）：这是每次 write/edit 都要过的热路径，同步读整文件会卡住 TUI。
@@ -201,8 +202,9 @@ export default function writeGuard(pi: ExtensionAPI) {
 			const entry = await lstat(absolute);
 			info = entry.isSymbolicLink() ? await stat(absolute).catch(() => undefined) : entry;
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return; // 目标真的不存在：允许新建
-			return { block: true, reason: "Cannot stat the target file — check the path and retry." };
+			const err = error as NodeJS.ErrnoException;
+			if (err.code === "ENOENT") return; // 目标真的不存在：允许新建
+			return { block: true, reason: `Cannot stat ${absolute}: ${err.code ?? err.message}` };
 		}
 		// 链接指向的目标不存在：读不到任何内容，也不当新文件。
 		if (!info) return { block: true, reason: BLOCK_REASON };
