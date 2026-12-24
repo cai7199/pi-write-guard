@@ -73,8 +73,10 @@ export function knowsContent(records: ReadRecord[], written: Identity | undefine
 export function textReadResult(content: unknown): boolean {
 	if (!Array.isArray(content) || content.length !== 1) return false;
 	const block = content[0] as { type?: unknown; text?: unknown } | null;
+	// 首行既认 1.10 的 `Read image file [mime]`，也认 1.11 带路径的 `Read image file <path> [mime]`；
+	// 图片回落到文本块一律不算“读过正文”。
 	return block?.type === "text" && typeof block.text === "string" &&
-		!/^Read image file \[[^\]\r\n]+\](?:\r?\n|$)/.test(block.text);
+		!/^Read image file .*\[[^\]\r\n]+\](?:\r?\n|$)/.test(block.text);
 }
 
 /**

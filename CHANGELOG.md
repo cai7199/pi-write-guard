@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2] — 2026-12-24
+
+### Changed
+
+- Path handling now matches Pi 1.11 built-in file tools: leading `@` and Unicode spaces (including U+3000) are preserved by `normalizeToolPath`; `readPath` tries the written spelling, then its AM/PM narrow-space, NFD, and curly-apostrophe variants, then the same variants with Unicode spaces normalized to ASCII spaces, without rewriting `cwd`.
+- `textReadResult` also recognizes Pi 1.11's `Read image file <path> [mime]` notice, so image fallback text does not count as having read file content.
+
 ## [0.1.1] — 2026-12-04
 
 ### Changed
