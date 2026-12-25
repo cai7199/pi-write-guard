@@ -1,25 +1,26 @@
 /**
- * ledger.ts — write-guard 的会话账本：行区间 / 自有 / allow / 编辑前身份四张表，加 tool_result 的簿记。
+ * ledger.ts — write-guard 的会话账本：行区间 / 自有 / allow / 编辑前哈希四张表，加 tool_result 的簿记。
  *
- * 全是纯数据 + 纯函数：recordResult 只认 state / event / cwd，不认宿主上下文；
+ * 内容身份只认 SHA-256：reads 的每条记录带读取时文件哈希，owned 存写后/编辑后的文件哈希。
+ * 保留在 data 层的都是纯函数；只有 recordResult 需要异步算哈希（不阻塞 TUI），
  * 会话过滤与身份校验留在 index.ts 的 tool_result 接线里。
- * knowsContent / textReadResult 与两个身份类型住在 decision.ts——账本要用它们，
+ * knowsContent / textReadResult 与记录类型住在 decision.ts——账本要用它们，
  * 但绝不能再从 index.ts 取：index → ledger → index 的环就是上一版留下的坑。
  */
-import { statSync } from "node:fs";
-import { pathKey } from "../lib/paths.ts";
-import { readPath, toolPath } from "../lib/tool-path.ts";
+import { pathKeyAsync } from "../lib/paths.ts";
+import { readPathAsync, toolPath } from "../lib/tool-path.ts";
 import { knowsContent, textReadContinues, textReadResult } from "./decision.ts";
-import type { Identity, ReadRecord } from "./decision.ts";
+import type { ReadRecord } from "./decision.ts";
+import { hashFile } from "./hash.ts";
 
-export type { Identity, ReadRecord };
+export type { ReadRecord };
 
 // ── 运行时状态 ──
-/** 进行中的 edit：tool_call 里登记的编辑前身份，tool_result 按 toolCallId 取走。 */
-export type PendingEdit = { key: string; absolute: string; before: Identity; at: number };
+/** 进行中的 edit：tool_call 里登记的编辑前内容哈希，tool_result 按 toolCallId 取走。 */
+export type PendingEdit = { key: string; absolute: string; beforeHash?: string; at: number };
 
 /**
- * 编辑前身份的保鲜期。
+ * 编辑前哈希的保鲜期。
  *
  * `tool_result` 是正常的取走通道，但**被别的扩展在 tool_call 里拦下**的 edit（cc-safety-net 之类）
  * 宿主不会派发 tool_result，条目只能靠时间兜底——否则 64 条上限会拿它当“最旧的”挤掉还在飞的真条目。
@@ -28,9 +29,9 @@ export const PENDING_EDIT_TTL_MS = 120_000;
 
 export type SessionState = {
 	reads: Map<string, ReadRecord[]>;
-	/** 自己写过、或经自己 edit 顺延过的文件 → 当时的文件身份；拿不到 stat 的写入不入账。 */
-	owned: Map<string, Identity>;
-	/** 编辑前身份按 toolCallId 配对；没被取走的最多留 64 条。 */
+	/** 自己写过、或经自己 edit 顺延过的文件 → 最后一次掌握的内容 SHA-256；拿不到哈希的写入不入账。 */
+	owned: Map<string, string>;
+	/** 编辑前哈希按 toolCallId 配对；没被取走的最多留 64 条。 */
 	pendingEdit: Map<string, PendingEdit>;
 	allowed: Set<string>;
 };
@@ -60,26 +61,26 @@ export function trackAllowed(set: Set<string>, key: string): void {
 	if (!oldest.done) set.delete(oldest.value);
 }
 
-/** 记录进行中的 edit 的编辑前身份；先清过期的，再按上限丢最旧的（只剩被拦或宿主没回报的残条）。 */
+/** 记录进行中的 edit 的编辑前哈希；先清过期的，再按上限丢最旧的（只剩被拦或宿主没回报的残条）。 */
 export function rememberEdit(
 	state: SessionState,
 	toolCallId: string,
 	key: string,
 	absolute: string,
-	before: Identity,
+	beforeHash: string | undefined,
 	now = Date.now(),
 ): void {
 	for (const [id, pending] of state.pendingEdit) {
 		if (now - pending.at > PENDING_EDIT_TTL_MS) state.pendingEdit.delete(id);
 	}
-	state.pendingEdit.set(toolCallId, { key, absolute, before, at: now });
+	state.pendingEdit.set(toolCallId, { key, absolute, beforeHash, at: now });
 	if (state.pendingEdit.size > 64) {
 		const oldest = state.pendingEdit.keys().next();
 		if (!oldest.done) state.pendingEdit.delete(oldest.value);
 	}
 }
 
-/** 取走一条编辑前身份（取走即删），供 tool_result 判断免读资格能否顺延。 */
+/** 取走一条编辑前哈希（取走即删），供 tool_result 判断免读资格能否顺延。 */
 export function takeEdit(state: SessionState, toolCallId: string): PendingEdit | undefined {
 	const pending = state.pendingEdit.get(toolCallId);
 	if (pending) state.pendingEdit.delete(toolCallId);
@@ -105,7 +106,7 @@ type Truncation = {
 export function readRecord(
 	input: { offset?: unknown; limit?: unknown },
 	details: unknown,
-	id: Identity,
+	sha256: string,
 	continues = false,
 ): ReadRecord | null {
 	const rawOffset = Number(input.offset);
@@ -123,12 +124,12 @@ export function readRecord(
 			const { truncatedBy, outputLines } = truncation;
 			if (truncatedBy !== "lines" && truncatedBy !== "bytes") return null;
 			if (typeof outputLines !== "number" || !Number.isSafeInteger(outputLines) || outputLines <= 0) return null;
-			return { offset, end: offset + outputLines - 1, ...id };
+			return { offset, end: offset + outputLines - 1, sha256 };
 		}
 	}
 	// 没有截断：正文里还有“Use offset=…”的，就是后面还有内容。
-	if (limit !== undefined && continues) return { offset, end: offset + limit - 1, ...id };
-	return { offset, end: null, ...id };
+	if (limit !== undefined && continues) return { offset, end: offset + limit - 1, sha256 };
+	return { offset, end: null, sha256 };
 }
 
 /**
@@ -145,68 +146,69 @@ type ToolResultEventLike = {
 };
 
 /**
- * tool_result 簿记（原 index.ts 处理器体）：write 入自有账，edit 顺延 / 作废免读，read 记行区间。
+ * tool_result 簿记：write 成功后入自有账、edit 成功后顺延/作废免读、read 记行区间。
  * 只改传入的 state；路径解析用传入的 cwd，不认识宿主上下文。
+ * 哈希失败时保守处理：不入账/清自有，等待下一次整读。全程吞掉 I/O 错误，绝不拒绝宿主钩子。
  */
-export function recordResult(state: SessionState, event: ToolResultEventLike, cwd: string): void {
+export async function recordResult(state: SessionState, event: ToolResultEventLike, cwd: string): Promise<void> {
 	// 不论成败都取走：失败的 edit 不该把半截状态留给后面的调用复用。
 	const pending = event.toolName === "edit" ? takeEdit(state, event.toolCallId) : undefined;
 	if (event.isError !== false) return;
 
 	if (event.toolName === "write") {
+		let key: string | undefined;
 		try {
 			const absolute = toolPath((event.input as { path?: unknown }).path, cwd);
-			const key = pathKey(absolute);
-			const written = statSync(absolute, { throwIfNoEntry: false });
-			// 拿不到身份就不入账：宁可下一次要求整读，也不凭“刚写过”放行。
-			if (written?.isFile()) trackFile(state.owned, key, { size: written.size, mtimeMs: written.mtimeMs });
-			else state.owned.delete(key);
-		} catch {}
+			key = await pathKeyAsync(absolute);
+			const sha256 = await hashFile(absolute);
+			trackFile(state.owned, key, sha256);
+		} catch {
+			if (key) state.owned.delete(key);
+		}
 		return;
 	}
 	if (event.toolName === "edit") {
 		if (!pending) return;
-		const { key, absolute, before } = pending;
-		let after: ReturnType<typeof statSync> | undefined;
 		try {
-			after = statSync(absolute, { throwIfNoEntry: false });
+			if (!pending.beforeHash) {
+				state.owned.delete(pending.key);
+				return;
+			}
+			const afterHash = await hashFile(pending.absolute);
+			// 编辑前那份内容确实掌握，编辑又是本会话亲手做的 → 新内容同样掌握，免读资格顺延；
+			// 否则这次 edit 只是“动过一个自己不了解的文件”，下一次 write 必须先整读。
+			if (knowsContent(state.reads.get(pending.key) ?? [], state.owned.get(pending.key), pending.beforeHash)) {
+				trackFile(state.owned, pending.key, afterHash);
+			} else {
+				state.owned.delete(pending.key);
+			}
 		} catch {
-			state.owned.delete(key);
-			return;
+			state.owned.delete(pending.key);
 		}
-		if (!after?.isFile()) {
-			state.owned.delete(key);
-			return;
-		}
-		// 编辑前那份内容确实掌握，编辑又是本会话亲手做的 → 新内容同样掌握，免读资格顺延；
-		// 否则这次 edit 只是“动过一个自己不了解的文件”，下一次 write 必须先整读。
-		if (knowsContent(state.reads.get(key) ?? [], state.owned.get(key), before)) {
-			trackFile(state.owned, key, { size: after.size, mtimeMs: after.mtimeMs });
-		} else state.owned.delete(key);
 		return;
 	}
 	if (event.toolName !== "read" || !textReadResult(event.content)) return;
 
+	let key: string;
 	let absolute: string;
-	let stat: ReturnType<typeof statSync> | undefined;
+	let sha256: string;
 	try {
-		absolute = readPath((event.input as { path?: unknown }).path, cwd);
-		stat = statSync(absolute, { throwIfNoEntry: false });
+		absolute = await readPathAsync((event.input as { path?: unknown }).path, cwd);
+		key = await pathKeyAsync(absolute);
+		sha256 = await hashFile(absolute);
 	} catch {
 		return;
 	}
-	if (!stat?.isFile()) return; // 图片/目录：没有行区间可记
 	const record = readRecord(
 		event.input as { offset?: unknown; limit?: unknown },
 		event.details,
-		{ size: stat.size, mtimeMs: stat.mtimeMs },
+		sha256,
 		textReadContinues(event.content),
 	);
 	if (!record) return;
-	const key = pathKey(absolute);
 	const records = state.reads.get(key) ?? [];
 	records.push(record);
-	// 同一身份下保留最近 64 段就足够表达“读遍全文”，超出后按记录数裁剪最旧的。
+	// 同一内容身份下保留最近 64 段就足够表达“读遍全文”，超出后按记录数裁剪最旧的。
 	if (records.length > 64) records.splice(0, records.length - 64);
 	trackFile(state.reads, key, records);
 }

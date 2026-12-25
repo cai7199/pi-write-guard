@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- 内容身份改为严格 SHA-256：不再用 `size + mtime` 判定内容是否变化（仅用于目标类型/空文件检查与哈希样本稳定核对）；同样大小且 mtime 相同的修改也会被发现，只 touch mtime 而内容不变则放行。
+- 每次成功原生 `read` 都为整个文件算哈希并记录行区间；分段读取只有哈希一致才能合并。哈希失败保守拦截/作废。
+- 只认原生 `read`/`write`/`edit` 工具事件；`powershell` 的 `Get-Content` 不算读取凭证。
+- 哈希、路径解析（`pathKeyAsync` / `readPathAsync`）与账本记录均为异步，避免在工具热路径阻塞事件循环；账本仅驻留内存，不落盘。
+
 ## [0.1.2] — 2026-12-24
 
 ### Changed

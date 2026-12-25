@@ -10,16 +10,21 @@
  *   - 不是本会话自己写过/建的文件（刚写下的内容算“已读”，但写完被改过就要求重读；
  *     一旦在本会话里重读全文，这笔过期账就作废，重新放行）
  *   - 本会话对它的读取没有覆盖全文（按行区间合并后必须 1..EOF 连续）
- *   - 读取之后文件未被外部改动（size + mtime 与读取时一致，否则要求重读）
+ *   - 读取之后文件内容未被外部改动（当前文件 SHA-256 与读取记录一致，否则要求重读）
  *
- * 授权只按会话算，不跨会话：新会话没读过就是没读过，不继承任何历史授权（不做内容哈希账本）。
- * 唯一的“已知内容”豁免是本会话用 write 写下的文件，且写完没人动过（size + mtime 未变）。
+ * 内容身份只认原始字节的 SHA-256（大小/mtime 不参与放行判断；mtime 仅在算哈希前后用于确认样本稳定）：
+ * 严格模式下不设阈值、不降级回 size+mtime；哈希失败就保守拦截或令读取作废。
+ * 只认原生 read 工具（含 codemode 嵌套调用同名工具）的读取结果；powershell 的 Get-Content 等 shell
+ * 读取不建立读取凭证（输出经格式化/截断，无法可靠对应原始文件与行区间）。
+ *
+ * 授权只按会话算，不跨会话：新会话没读过就是没读过，不继承任何历史授权（账本纯内存、不落盘）。
+ * 唯一的“已知内容”豁免是本会话用 write 写下的文件，且写完内容哈希未变。
  *
  * 只拦 write（整文件替换）。edit 不拦：它的 oldText 必须与磁盘逐字匹配，写错当场失败——
  * 能改的只能是它报得出的文本，报得出来就说明它手里有那段内容，不存在“凭印象覆盖”这个通道。
  *
  * 但 edit 成功之后照样记账：只有“编辑前那份内容本会话确实掌握”
- * （整读过，或那份内容就是本会话写下的）才把免读资格顺延到编辑后的新身份；不掌握就直接作废，
+ * （整读过，或那份内容就是本会话写下的）才把免读资格顺延到编辑后的内容；不掌握就直接作废，
  * 免得一次“只知道片段”的 edit 把整个文件洗成“已读”。
  *
  * 放行方式：
@@ -31,22 +36,25 @@
  * 拦住时只回一句英文，不解释原因、不给 offset 建议：
  *   Read the whole file before overwriting it.
  *
- * 没有“文件太大就不查”这种分支：判“读全了没”只看 read 自己记下的行区间与 EOF 信号（见 readRecord），
- * 不读文件、也不数行，所以不存在需要设上限的地方。
+ * 没有“文件太大就不查”这种分支：判“读全了没”只看 read 自己记下的行区间与 EOF 信号（见 readRecord）；
+ * 每个成功的原生 read 结果都会为整个文件算一次 SHA-256 作为内容版本基线。
  *
- * 明确不覆盖的盲区：bash / powershell 里的重定向、Set-Content 等写文件方式不经过本扩展。
+ * 明确不覆盖的盲区：bash / powershell 里的重定向、Set-Content 等写文件方式不经过本扩展；
+ * 它们改了文件内容只会让已记录的哈希失效，后续受保护的 write 会被要求重读。
  */
 import { lstat, stat } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import { isAbsolute, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { pathKey } from "../lib/paths.ts";
+import { pathKeyAsync } from "../lib/paths.ts";
 import { loadJsonConfig } from "../lib/json-config.ts";
 import { toolPath } from "../lib/tool-path.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { recordResult, rememberEdit, trackAllowed } from "./ledger.ts";
 import type { SessionState } from "./ledger.ts";
+import { hashFile } from "./hash.ts";
 export * from "./ledger.ts";
+export { hashFile } from "./hash.ts";
 
 // 纯判定层：行区间账本 + 拦不拦（实现在 decision.ts，这里的名字全部转出去）。
 // ledger.ts 反向要用 knowsContent / textReadResult，依赖方向是 ledger → decision ← index，不再成环。
@@ -58,7 +66,7 @@ import {
 	hasFullRead,
 	staleOnly,
 } from "./decision.ts";
-import type { GateInput, Identity } from "./decision.ts";
+
 export type GuardConfig = {
 	schema: number;
 	enabled: boolean;
@@ -96,8 +104,8 @@ export function loadConfig(
 
 // ── 路径归一化：实现在 lib/（内置工具的前缀处理在 core 内部，不可 import）──
 
-export { normalizeToolPath, readPath, toolPath } from "../lib/tool-path.ts";
-export { pathKey } from "../lib/paths.ts";
+export { normalizeToolPath, readPath, readPathAsync, toolPath } from "../lib/tool-path.ts";
+export { pathKey, pathKeyAsync } from "../lib/paths.ts";
 
 // ── 显示路径 ──
 
@@ -185,7 +193,7 @@ export default function writeGuard(pi: ExtensionAPI) {
 		if (!config.enabled) return;
 		const isWrite = event.toolName === "write";
 		const isEdit = event.toolName === "edit";
-		// edit 不拦，但要走一趟：它的“编辑前身份”决定下一次 write 认不认账。
+		// edit 不拦，但要走一趟：它的“编辑前哈希”决定下一次 write 认不认账。
 		if (!isWrite && !isEdit) return;
 		const input = event.input as { path?: unknown };
 		let absolute: string;
@@ -196,7 +204,7 @@ export default function writeGuard(pi: ExtensionAPI) {
 			return { block: true, reason: `Cannot resolve ${JSON.stringify(input.path)}: ${message}` };
 		}
 		// lstat：悬空符号链接不能被当成“不存在的新文件”放行；指向真实文件的链接按目标核对。
-		// 全部走异步（fs/promises）：这是每次 write/edit 都要过的热路径，同步读整文件会卡住 TUI。
+		// stat 在这里只判断存在/类型/是否空文件，以及给哈希样本做稳定检查，不作为内容身份。
 		let info: Stats | undefined;
 		try {
 			const entry = await lstat(absolute);
@@ -227,45 +235,58 @@ export default function writeGuard(pi: ExtensionAPI) {
 			if (isWrite) return { block: true, reason: SESSION_BLOCK_REASON };
 			return;
 		}
-		const key = pathKey(absolute);
+		const key = await pathKeyAsync(absolute);
 		const state = stateFor(session.id);
-		const identity: Identity = { size: info.size, mtimeMs: info.mtimeMs };
-		// 编辑前身份与门禁无关：edit 不拦，但这次编辑仍要能认出来。
-		if (isEdit) rememberEdit(state, event.toolCallId, key, absolute, identity);
-		// edit 到这里就结束：记完编辑前身份便放行。
-		if (!isWrite) return;
+		if (isEdit) {
+			// edit 本身不拦；算不出哈希就记 undefined，成功后会把免读资格作废。
+			let beforeHash: string | undefined;
+			try {
+				beforeHash = await hashFile(absolute);
+			} catch {
+				beforeHash = undefined;
+			}
+			rememberEdit(state, event.toolCallId, key, absolute, beforeHash);
+			return;
+		}
 
 		const display = displayPath(key, ctx.cwd);
 		if (state.allowed.has(key)) return;
-		// 本会话自己写过：只有“写完之后没人动过”才继续免读。
-		let ownedChanged = false;
-		const ownedBefore = state.owned.get(key);
-		if (ownedBefore) {
-			if (ownedBefore.size === identity.size && ownedBefore.mtimeMs === identity.mtimeMs) return;
-			ownedChanged = true;
+		let currentHash: string;
+		try {
+			currentHash = await hashFile(absolute);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			return { block: true, reason: `Cannot verify file contents: ${message}` };
 		}
-
 		// 放行时返回 undefined（返回 { block: false } 也算放行，但语义上更含糊）。
-		const gate = (input: GateInput) => {
+		const gate = (input: Parameters<typeof decision>[0]) => {
 			const verdict = decision(input);
-			// 被拦下的 edit 不会执行，登记的编辑前身份不该留到以后。
-			if (verdict.block && isEdit) state.pendingEdit.delete(event.toolCallId);
 			return verdict.block ? verdict : undefined;
 		};
 
+		// 本会话自己写过：只有“写完之后内容没变”才继续免读。
+		let ownedChanged = false;
+		const ownedHash = state.owned.get(key);
+		if (ownedHash !== undefined) {
+			if (ownedHash === currentHash) return;
+			ownedChanged = true;
+		}
+
 		const records = state.reads.get(key) ?? [];
 		// 洗账必须先于快路：走快路的正是“写过 → 外人改过 → 整篇重读”这条最常见的路径，
-		// 先早退就把清账跳过去了，账本是里会留一条永远不退的旧身份。
-		if (ownedChanged && hasFullRead(records, identity)) {
+		// 先早退就把清账跳过去了，账本里会留一条永远不退的旧哈希。
+		if (ownedChanged && hasFullRead(records, currentHash)) {
 			state.owned.delete(key);
 			ownedChanged = false;
 		}
-		// 快速通道：本会话已从头读到 EOF，而且文件没变过。
-		if (hasFullRead(records, identity)) return;
-		if (records.length === 0 || staleOnly(records, identity)) return gate({ display, size: info.size, neverRead: records.length === 0, stale: records.length > 0 });
+		// 快速通道：本会话已从头读到 EOF，而且当前内容哈希与读取时一致。
+		if (hasFullRead(records, currentHash)) return;
+		if (records.length === 0 || staleOnly(records, currentHash)) {
+			return gate({ display, size: info.size, neverRead: records.length === 0, stale: records.length > 0 });
+		}
 
 		// 剩下的只能是“读了几段，但没盖到末尾”：从记录本身就能看出来，不需要把文件读一遍。
-		const gaps = coverageGaps(records, Number.POSITIVE_INFINITY, identity);
+		const gaps = coverageGaps(records, Number.POSITIVE_INFINITY, currentHash);
 		if (ownedChanged && gaps.length === 0) {
 			state.owned.delete(key);
 			ownedChanged = false;
@@ -273,11 +294,11 @@ export default function writeGuard(pi: ExtensionAPI) {
 		return gate({ display, size: info.size, gaps, ownedChanged });
 	});
 
-	pi.on("tool_result", (event, ctx) => {
+	pi.on("tool_result", async (event, ctx) => {
 		if (event.toolName !== "read" && event.toolName !== "write" && event.toolName !== "edit") return;
 		const session = sessionIdentity(ctx);
 		if (session.kind !== "session" || sessionClosed || (activeSession && session.id !== activeSession)) return;
-		recordResult(stateFor(session.id), event, ctx.cwd);
+		await recordResult(stateFor(session.id), event, ctx.cwd);
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
@@ -325,7 +346,7 @@ export default function writeGuard(pi: ExtensionAPI) {
 					return;
 				}
 				try {
-					const key = pathKey(toolPath(rest.join(" "), ctx.cwd));
+					const key = await pathKeyAsync(toolPath(rest.join(" "), ctx.cwd));
 					trackAllowed(state.allowed, key);
 					ctx.ui?.notify?.(`write-guard: allowed ${displayPath(key, ctx.cwd)} for this session`, "info");
 				} catch {

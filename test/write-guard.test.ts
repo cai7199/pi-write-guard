@@ -2,7 +2,7 @@
 // 重点钉住 edit 的记账规则——编辑前的内容是否真的掌握，决定编辑后的免读资格能否顺延。
 // 跑法：node --experimental-transform-types --test test/write-guard.test.ts
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
@@ -116,14 +116,42 @@ test("新建文件直接放行；自己写过的文件不必读也能再覆盖",
 	assert.deepEqual(await h.write(file, "two\n"), { blocked: false }, "本会话写过且没人动过 → 免读");
 });
 
-test("外部改动（size/mtime 变了）之后覆盖被拦", async t => {
+test("外部改动之后覆盖被拦（即使大小和 mtime 未变）", async t => {
 	const h = makeHarness(t);
 	const file = join(h.dir, "b.txt");
 	assert.equal((await h.write(file, "one\n")).blocked, false);
 	writeFileSync(file, "one changed\n"); // 模拟 shell 重定向 / 格式化钩子
-	const verdict = await h.write(file, "two\n");
+	assert.equal((await h.write(file, "two\n")).blocked, true);
+	// 同样大小 + 恢复 mtime：size/mtime 检查会漏，SHA-256 必须仍拦截。
+	assert.equal((await h.read(file)).blocked, false);
+	assert.equal((await h.write(file, "abcd\n")).blocked, false);
+	const before = statSync(file);
+	writeFileSync(file, "wxyz\n");
+	utimesSync(file, before.atimeMs / 1000, before.mtimeMs / 1000);
+	const verdict = await h.write(file, "next\n");
 	assert.equal(verdict.blocked, true);
 	assert.equal(verdict.reason, BLOCK);
+});
+
+test("只 touch mtime、内容不变仍放行（哈希优于元数据）", async t => {
+	const h = makeHarness(t);
+	const file = join(h.dir, "b-touch.txt");
+	assert.equal((await h.write(file, "same\n")).blocked, false);
+	const later = new Date(Date.now() + 5000);
+	utimesSync(file, later, later);
+	assert.equal((await h.write(file, "next\n")).blocked, false);
+});
+
+test("分段读取之间文件变了：不同哈希的记录不能拼成整读", async t => {
+	const h = makeHarness(t);
+	const file = join(h.dir, "chunks.txt");
+	writeFileSync(file, "l1\nl2\nl3\nl4\nl5\n");
+	assert.equal((await h.read(file, { offset: 1, limit: 2 })).blocked, false);
+	writeFileSync(file, "x1\nx2\nx3\nx4\nx5\n");
+	assert.equal((await h.read(file, { offset: 3, limit: 3 })).blocked, false);
+	assert.equal((await h.write(file, "z\n")).blocked, true, "两段哈希不同，合成不了全文");
+	assert.equal((await h.read(file)).blocked, false);
+	assert.equal((await h.write(file, "z\n")).blocked, false);
 });
 
 test("只读片段不算读；整读 1..EOF 才放行", async t => {
@@ -207,41 +235,53 @@ test("mergeRanges / missingRanges：相邻区间合并，缺口按 1..total 报"
 	assert.deepEqual(guard.missingRanges([], 0), [], "空文件没有缺口");
 });
 
-test("coverageGaps：只采信身份一致的记录，end=null 视作读到 EOF", () => {
-	const id = { size: 20, mtimeMs: 5 };
-	assert.deepEqual(guard.coverageGaps([{ offset: 1, end: 3, ...id }], 5, id), [[4, 5]]);
-	assert.deepEqual(guard.coverageGaps([{ offset: 1, end: 3, ...id }, { offset: 4, end: null, ...id }], 5, id), []);
-	assert.deepEqual(guard.coverageGaps([], 5, id), [[1, 5]]);
-	const stale = [{ offset: 1, end: null, size: 21, mtimeMs: 6 }];
-	assert.deepEqual(guard.coverageGaps(stale, 5, id), [[1, 5]], "身份过期的整读记录不认");
-	assert.equal(guard.staleOnly(stale, id), true);
-	assert.equal(guard.staleOnly([], id), false);
+test("coverageGaps：只采信哈希一致的记录，end=null 视作读到 EOF", () => {
+	const hash = "a".repeat(64);
+	const other = "b".repeat(64);
+	assert.deepEqual(guard.coverageGaps([{ offset: 1, end: 3, sha256: hash }], 5, hash), [[4, 5]]);
+	assert.deepEqual(guard.coverageGaps([{ offset: 1, end: 3, sha256: hash }, { offset: 4, end: null, sha256: hash }], 5, hash), []);
+	assert.deepEqual(guard.coverageGaps([], 5, hash), [[1, 5]]);
+	const stale = [{ offset: 1, end: null, sha256: other }];
+	assert.deepEqual(guard.coverageGaps(stale, 5, hash), [[1, 5]], "哈希过期的整读记录不认");
+	assert.equal(guard.staleOnly(stale, hash), true);
+	assert.equal(guard.staleOnly([], hash), false);
 });
 
 test("hasFullRead / knowsContent：整读与“自己写过”是两种掌握内容的方式", () => {
-	const id = { size: 20, mtimeMs: 5 };
-	assert.equal(guard.hasFullRead([{ offset: 1, end: null, ...id }], id), true);
-	assert.equal(guard.hasFullRead([{ offset: 2, end: null, ...id }], id), false, "offset 不从 1 开始不算整读");
-	assert.equal(guard.hasFullRead([{ offset: 1, end: 3, ...id }], id), false, "读到 EOF 才算");
-	assert.equal(guard.knowsContent([{ offset: 1, end: null, ...id }], undefined, id), true);
-	assert.equal(guard.knowsContent([], { size: 20, mtimeMs: 5 }, id), true);
-	assert.equal(guard.knowsContent([], { size: 20, mtimeMs: 6 }, id), false, "身份不同就是不知道");
-	assert.equal(guard.knowsContent([], undefined, id), false);
+	const hash = "a".repeat(64);
+	const other = "b".repeat(64);
+	assert.equal(guard.hasFullRead([{ offset: 1, end: null, sha256: hash }], hash), true);
+	assert.equal(guard.hasFullRead([{ offset: 2, end: null, sha256: hash }], hash), false, "offset 不从 1 开始不算整读");
+	assert.equal(guard.hasFullRead([{ offset: 1, end: 3, sha256: hash }], hash), false, "读到 EOF 才算");
+	assert.equal(guard.knowsContent([{ offset: 1, end: null, sha256: hash }], undefined, hash), true);
+	assert.equal(guard.knowsContent([], hash, hash), true);
+	assert.equal(guard.knowsContent([], other, hash), false, "哈希不同就是不知道");
+	assert.equal(guard.knowsContent([], undefined, hash), false);
 });
 
 test("readRecord：按参数与截断详情换算出覆盖区间", () => {
-	const id = { size: 10, mtimeMs: 1 };
-	assert.deepEqual(guard.readRecord({}, undefined, id), { offset: 1, end: null, ...id }, "无参 = 整文件");
-	assert.deepEqual(guard.readRecord({ offset: 3 }, undefined, id), { offset: 3, end: null, ...id });
-	assert.deepEqual(guard.readRecord({ offset: 3, limit: 4 }, undefined, id, true), { offset: 3, end: 6, ...id }, "后面还有内容 → 只覆盖到这一段末尾");
-	assert.deepEqual(guard.readRecord({ offset: 3, limit: 4 }, undefined, id, false), { offset: 3, end: null, ...id }, "没有下文 → 这一段读到 EOF");
-	assert.deepEqual(guard.readRecord({}, { truncation: { truncatedBy: "lines", outputLines: 5 } }, id), {
+	const hash = "a".repeat(64);
+	assert.deepEqual(guard.readRecord({}, undefined, hash), { offset: 1, end: null, sha256: hash }, "无参 = 整文件");
+	assert.deepEqual(guard.readRecord({ offset: 3 }, undefined, hash), { offset: 3, end: null, sha256: hash });
+	assert.deepEqual(guard.readRecord({ offset: 3, limit: 4 }, undefined, hash, true), { offset: 3, end: 6, sha256: hash }, "后面还有内容 → 只覆盖到这一段末尾");
+	assert.deepEqual(guard.readRecord({ offset: 3, limit: 4 }, undefined, hash, false), { offset: 3, end: null, sha256: hash }, "没有下文 → 这一段读到 EOF");
+	assert.deepEqual(guard.readRecord({}, { truncation: { truncatedBy: "lines", outputLines: 5 } }, hash), {
 		offset: 1,
 		end: 5,
-		...id,
+		sha256: hash,
 	});
-	assert.equal(guard.readRecord({}, { truncation: { firstLineExceedsLimit: true } }, id), null, "首行超长不记");
-	assert.equal(guard.readRecord({ limit: 0 }, undefined, id), null, "limit=0 没读到任何行");
+	assert.equal(guard.readRecord({}, { truncation: { firstLineExceedsLimit: true } }, hash), null, "首行超长不记");
+	assert.equal(guard.readRecord({ limit: 0 }, undefined, hash), null, "limit=0 没读到任何行");
+});
+
+test("pathKeyAsync / readPathAsync 与同步版结果一致", async t => {
+	const h = makeHarness(t);
+	const file = join(h.dir, "async.txt");
+	writeFileSync(file, "async\n");
+	assert.equal(await guard.pathKeyAsync(file), guard.pathKey(file));
+	assert.equal(await guard.readPathAsync("async.txt", h.dir), guard.readPath("async.txt", h.dir));
+	const missing = join(h.dir, "missing.txt");
+	assert.equal(await guard.pathKeyAsync(missing), guard.pathKey(missing));
 });
 
 test("normalizeConfig：非法值回落默认，未知字段忽略", () => {

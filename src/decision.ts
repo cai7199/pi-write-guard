@@ -1,11 +1,13 @@
 // write-guard 的纯判定层：读过的行区间、掌握程度、拦还是不拦。
 //
+// 内容身份只有一个：文件原始字节的 SHA-256。size/mtime 不参与新鲜度判断，
+// 只用于哈希计算期间确认样本稳定（见 hash.ts）。
+//
 // 这里**不含任何会话状态、不碰 I/O**——`ledger.ts` 要回查「这次 read 是否让本会话掌握了它」，
 // 若这些谓词留在 index.ts，ledger → index → ledger 就成了循环依赖（ESM 下能跑，但任何一次
 // 打包/加载顺序变化都可能炸，而且看不出炸在哪）。所以它们是独立的第一层。
 /** 一次成功 read 覆盖的行区间；end 为 null 表示“从 offset 一直读到文件末尾”。 */
-export type ReadRecord = { offset: number; end: number | null; size: number; mtimeMs: number };
-export type Identity = { size: number; mtimeMs: number };
+export type ReadRecord = { offset: number; end: number | null; sha256: string };
 
 export function mergeRanges(ranges: Array<[number, number]>): Array<[number, number]> {
 	const sorted = ranges.filter(([start, end]) => end >= start).sort((a, b) => a[0] - b[0]);
@@ -32,9 +34,13 @@ export function missingRanges(covered: Array<[number, number]>, total: number): 
 	return gaps;
 }
 
-/** 只采信“读取时的文件身份与当前一致”的记录，再换算成覆盖区间。 */
-export function coverageGaps(records: ReadRecord[], total: number, id: Identity): Array<[number, number]> {
-	const fresh = records.filter(record => record.size === id.size && record.mtimeMs === id.mtimeMs);
+function freshRecords(records: ReadRecord[], sha256: string): ReadRecord[] {
+	return records.filter(record => record.sha256 === sha256);
+}
+
+/** 只采信“读取时的内容哈希与当前一致”的记录，再换算成覆盖区间。 */
+export function coverageGaps(records: ReadRecord[], total: number, sha256: string): Array<[number, number]> {
+	const fresh = freshRecords(records, sha256);
 	if (fresh.length === 0) return total > 0 ? [[1, total]] : [];
 	const ranges = fresh.map<[number, number]>(record => [
 		Math.min(record.offset, total),
@@ -43,17 +49,17 @@ export function coverageGaps(records: ReadRecord[], total: number, id: Identity)
 	return missingRanges(ranges, total);
 }
 
-export function staleOnly(records: ReadRecord[], id: Identity): boolean {
-	return records.length > 0 && !records.some(record => record.size === id.size && record.mtimeMs === id.mtimeMs);
+export function staleOnly(records: ReadRecord[], sha256: string): boolean {
+	return records.length > 0 && freshRecords(records, sha256).length === 0;
 }
 
 /**
- * 本会话是否掌握了该身份下的完整内容：身份匹配的记录合并后能从第 1 行连续盖到 EOF。
+ * 本会话是否掌握了当前哈希下的完整内容：哈希匹配的记录合并后能从第 1 行连续盖到 EOF。
  * 分段读也算整读：每段的 EOF 信号来自 read 的返回（请求 N 行只拿到更少 → 这一段到末尾了），
  * 所以不需要知道文件总行数，也就不需要把文件读一遍。
  */
-export function hasFullRead(records: ReadRecord[], id: Identity): boolean {
-	const fresh = records.filter(record => record.size === id.size && record.mtimeMs === id.mtimeMs);
+export function hasFullRead(records: ReadRecord[], sha256: string): boolean {
+	const fresh = freshRecords(records, sha256);
 	if (fresh.length === 0) return false;
 	if (fresh.some(record => record.offset <= 1 && record.end === null)) return true;
 	const merged = mergeRanges(fresh.map(record => [record.offset, record.end ?? Number.POSITIVE_INFINITY] as [number, number]));
@@ -62,12 +68,12 @@ export function hasFullRead(records: ReadRecord[], id: Identity): boolean {
 }
 
 /**
- * 本会话是否掌握该文件在身份 `id` 时刻的完整内容：整读过它，或那份内容就是本会话写下的。
+ * 本会话是否掌握该哈希时刻的完整内容：整读过它，或那份内容就是本会话写下的。
  * edit 之后免读资格能不能顺延，就看这条。
  */
-export function knowsContent(records: ReadRecord[], written: Identity | undefined, id: Identity): boolean {
-	if (hasFullRead(records, id)) return true;
-	return written !== undefined && written.size === id.size && written.mtimeMs === id.mtimeMs;
+export function knowsContent(records: ReadRecord[], written: string | undefined, sha256: string): boolean {
+	if (hasFullRead(records, sha256)) return true;
+	return written === sha256;
 }
 
 export function textReadResult(content: unknown): boolean {
@@ -101,10 +107,11 @@ export type Decision =
 
 export type GateInput = {
 	display: string;
-	size: number;
+	/** 仅用于调试/展示；不参与内容是否变化的判定。 */
+	size?: number;
 	gaps?: Array<[number, number]>;
 	stale?: boolean;
-	/** 本会话写过它，但写完被外部改过（size/mtime 变了）。 */
+	/** 本会话写过它，但写完内容哈希变了。 */
 	ownedChanged?: boolean;
 	/** 本会话对它一条读取记录都没有（不是“只读了片段”）。 */
 	neverRead?: boolean;
